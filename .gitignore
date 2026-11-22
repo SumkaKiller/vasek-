@@ -1,2 +1,7 @@
 /target
 api_key.txt
+*.db
+*.db-wal
+*.db-shm
+*.mp3
+
