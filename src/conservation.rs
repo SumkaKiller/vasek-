@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Message {
     pub role: String,
     pub content: String,
@@ -35,5 +35,18 @@ impl Conversation {
 
     pub fn history(&self) -> &[Message] {
         &self.history
+    }
+
+    pub fn set_system_prompt(&mut self, prompt: String) {
+        if let Some(first) = self.history.first_mut() {
+            first.content = prompt;
+        }
+    }
+
+    pub fn add_message(&mut self, role: &str, content: &str) {
+        self.history.push(Message {
+            role: role.to_string(),
+            content: content.to_string(),
+        });
     }
 }

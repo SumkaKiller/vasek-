@@ -1,4 +1,4 @@
-﻿use rusqlite::{Connection, Result, params};
+use rusqlite::{Connection, Result, params};
 
 pub fn init() -> Result<Connection, Box<dyn std::error::Error>> {
     let conn = rusqlite::Connection::open("memory.db")?;
@@ -33,6 +33,15 @@ pub fn init() -> Result<Connection, Box<dyn std::error::Error>> {
         (),
     )?;
 
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS day_buffer (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL
+        )",
+        (),
+    )?;
 
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
 
@@ -95,3 +104,29 @@ pub fn search_episodes(conn: &Connection, query: &str, limit: usize) -> Result<V
 }
 
 
+
+pub fn append_day_message(conn: &Connection, role: &str, content: &str) -> Result<()> {
+    conn.execute("INSERT INTO day_buffer (created_at, role, content) VALUES (unixepoch(), ?1, ?2)", params![role, content])?;
+    Ok(())
+}
+
+pub fn get_day_messages(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut daym = conn.prepare("SELECT role, content FROM day_buffer ORDER BY id ASC")?;
+    let rows = daym.query_map([], |row| {
+        let t1: String = row.get(0)?;
+        let t2: String = row.get(1)?;
+        Ok((t1, t2))
+    })?;
+
+    rows.collect()
+}
+
+pub fn has_yesterday_messages(conn: &Connection) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT 1 FROM day_buffer WHERE created_at < unixepoch('now', 'localtime', 'start of day') LIMIT 1")?;
+    stmt.exists([])
+}
+
+pub fn clear_day_buffer(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM day_buffer", ())?;
+    Ok(())
+}
