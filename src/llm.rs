@@ -1,14 +1,20 @@
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::API_KEY;
 use crate::conservation::{Conversation, Message};
-use serde_json::{json};
+use crate::memory;
 
+
+const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+const CHAT_MODEL: &str = "x-ai/grok-4.3";
+const COMPRESS_MODEL: &str = "z-ai/glm-5.3";
 
 const COMPRESS_PROMPT: &str = r#"Ты — аналитик долговременной памяти личного ИИ-советника.
 Прочитай текущее «Личное дело» пользователя и полную переписку за день.
 Выдели ТОЛЬКО то, что реально важно помнить дальше: цели, привычки, здоровье/вес, планы, машины, проекты, сильные эмоции, проблемы и важные выводы.
 Бытовой мусор и случайные справочные вопросы («как работает кондиционер», «сколько время», «привет/пока») — ИГНОРИРУЙ полностью.
+КРИТИЧЕСКИ ВАЖНО: в `core_updates` и как факты о пользователе записывай ТОЛЬКО то, что сообщил, решил или подтвердил сам пользователь (`user:`). НИКОГДА не записывай туда советы, предположения или примеры от `assistant:` (если пользователь не ответил на них явным согласием).
 Пиши строго трезвым, объективным языком БЕЗ ролевого стёба и мата.
 
 Ответ верни строго в формате json:
@@ -29,14 +35,6 @@ const COMPRESS_PROMPT: &str = r#"Ты — аналитик долговреме�
 }
 Если за день не было ничего важного — верни пустые массивы."#;
 
-#[derive(Serialize)]
-struct ChatRequest<'a> {
-    model: &'a str,
-    messages: &'a [Message],
-    max_tokens: u32,
-    temperature: f32,
-}
-
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<Choice>,
@@ -47,9 +45,25 @@ struct Choice {
     message: AssistantMessage,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct AssistantMessage {
-    content: String,
+    role: Option<String>,
+    content: Option<String>,
+    tool_calls: Option<Vec<ToolCall>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    call_type: String,
+    function: FunctionCall,
+}
+
+#[derive(Deserialize, Serialize)]
+struct FunctionCall {
+    name: String,
+    arguments: String,
 }
 #[derive(Deserialize)]
 pub struct DaySummary {
@@ -67,38 +81,172 @@ pub struct CoreUpdate {
     pub section: String,
     pub content: String
 }
+fn tools_schema() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "search_episodes",
+                "description": "Поиск прошлых эпизодов и событий из памяти по ключевым словам.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Ключевые слова для поиска (через пробел, например: 'вес диета' или 'оранж пай проект')"
+                        }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_recent_episodes",
+                "description": "Получить эпизоды памяти за последние N дней (удобно, когда спрашивают про вчера, неделю и т.д.).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "days_back": {
+                            "type": "integer",
+                            "description": "За сколько последних дней искать: 1 = со вчера, 7 = за неделю, 30 = за месяц"
+                        }
+                    },
+                    "required": ["days_back"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_core_section",
+                "description": "Обновить или удалить секцию в 'Личном деле' пользователя. Вызывай ТОЛЬКО когда пользователь сам сообщил новый важный факт о себе или явно попросил что-то запомнить, исправить или забыть. На приветствия и болтовню НЕ вызывай.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "section": {
+                            "type": "string",
+                            "enum": ["identity", "active_goals", "habits", "advisor_rules"],
+                            "description": "Имя секции в Личном деле"
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Новый полный текст секции. Передай пустую строку, чтобы удалить секцию."
+                        }
+                    },
+                    "required": ["section", "content"]
+                }
+            }
+        }
+    ])
+}
+
+fn run_tool(conn: &rusqlite::Connection, name: &str, args_json: &str) -> String {
+    let args: Value = serde_json::from_str(args_json).unwrap_or_else(|_| json!({}));
+
+    match name {
+        "search_episodes" => {
+            let query = args["query"].as_str().unwrap_or("");
+            match memory::search_episodes(conn, query, 8) {
+                Ok(items) if items.is_empty() => "Ничего не найдено.".to_string(),
+                Ok(items) => items.join("\n"),
+                Err(e) => format!("Ошибка поиска: {}", e),
+            }
+        }
+        "get_recent_episodes" => {
+            let days = args["days_back"].as_i64().unwrap_or(7);
+            match memory::get_recent_episodes(conn, days, 15) {
+                Ok(items) if items.is_empty() => "За этот период эпизодов нет.".to_string(),
+                Ok(items) => items.join("\n"),
+                Err(e) => format!("Ошибка чтения эпизодов: {}", e),
+            }
+        }
+        "update_core_section" => {
+            let section = args["section"].as_str().unwrap_or("");
+            let content = args["content"].as_str().unwrap_or("");
+            if section.is_empty() {
+                return "Ошибка: не указана секция.".to_string();
+            }
+            match memory::set_core_section(conn, section, content) {
+                Ok(()) => {
+                    println!("[память: обновлена секция {}]", section);
+                    "Готово, секция обновлена.".to_string()
+                }
+                Err(e) => format!("Ошибка обновления ядра: {}", e),
+            }
+        }
+        _ => format!("Неизвестный инструмент: {}", name),
+    }
+}
+
 pub async fn llm_req(
     client: &reqwest::Client,
     conv: &Conversation,
+    conn: &rusqlite::Connection,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let body = ChatRequest {
-        model: "deepseek-flash",
-        messages: conv.history(),
-        max_tokens: 1000,
-        temperature: 1.3,
-    };
+    let mut messages: Vec<Value> = conv
+        .history()
+        .iter()
+        .map(|m| json!({"role": m.role, "content": m.content}))
+        .collect();
+    let tools = tools_schema();
 
-    let resp = client
-        .post("https://api.deepseek.com/chat/completions")
-        .header("Authorization", format!("Bearer {}", API_KEY))
-        .json(&body)
-        .send()
-        .await?;
+    for _ in 0..4 {
+        let body = json!({
+            "model": CHAT_MODEL,
+            "messages": &messages,
+            "tools": &tools,
+            "reasoning": { "effort": "none" },
+            "max_tokens": 500,
+            "temperature": 0.9,
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.3,
+        });
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err_text = resp.text().await?;
-        return Err(format!("DeepSeek HTTP {}: {}", status, err_text).into());
+        let resp = client
+            .post(OPENROUTER_URL)
+            .header("Authorization", format!("Bearer {}", API_KEY))
+            .json(&body)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await?;
+            return Err(format!("OpenRouter HTTP {}: {}", status, err_text).into());
+        }
+
+        let data: ChatResponse = resp.json().await?;
+        let first = data
+            .choices
+            .into_iter()
+            .next()
+            .ok_or("Пустой ответ от OpenRouter")?;
+
+        let msg = first.message;
+        if let Some(tool_calls) = msg.tool_calls.filter(|tc| !tc.is_empty()) {
+            messages.push(json!({
+                "role": "assistant",
+                "content": msg.content,
+                "tool_calls": &tool_calls,
+            }));
+
+            for tc in tool_calls {
+                let result = run_tool(conn, &tc.function.name, &tc.function.arguments);
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": result,
+                }));
+            }
+            continue;
+        }
+
+        return Ok(msg.content.unwrap_or_default());
     }
 
-    let data: ChatResponse = resp.json().await?;
-    let first = data
-        .choices
-        .into_iter()
-        .next()
-        .ok_or("Пустой ответ от DeepSeek")?;
-
-    Ok(first.message.content)
+    Err("Превышен лимит вызовов инструментов".into())
 }
 
 
@@ -116,15 +264,15 @@ pub async fn compress_day(client: &reqwest::Client, current_core: &str, day_tran
     ];
 
     let body = json!({
-        "model": "deepseek-flash",
+        "model": COMPRESS_MODEL,
         "messages": &messages,
-        "max_tokens": 2500,
+        "max_tokens": 4000,
         "temperature": 0.2,
         "response_format": { "type": "json_object" },
     });
 
     let resp = client
-        .post("https://api.deepseek.com/chat/completions")
+        .post(OPENROUTER_URL)
         .header("Authorization", format!("Bearer {}", API_KEY))
         .json(&body)
         .send()
@@ -133,7 +281,7 @@ pub async fn compress_day(client: &reqwest::Client, current_core: &str, day_tran
     if !resp.status().is_success() {
         let status = resp.status();
         let err_text = resp.text().await?;
-        return Err(format!("DeepSeek HTTP {}: {}", status, err_text).into());
+        return Err(format!("OpenRouter HTTP {}: {}", status, err_text).into());
     }
 
     let data: ChatResponse = resp.json().await?;
@@ -141,12 +289,19 @@ pub async fn compress_day(client: &reqwest::Client, current_core: &str, day_tran
         .choices
         .into_iter()
         .next()
-        .ok_or("Пустой ответ от DeepSeek")?;
+        .ok_or("Пустой ответ от OpenRouter")?;
 
-    let summary: DaySummary = serde_json::from_str(&first.message.content).map_err(|e| {
+    let raw = first.message.content.unwrap_or_default();
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let summary: DaySummary = serde_json::from_str(cleaned).map_err(|e| {
         format!(
-            "Ошибка парсинга JSON от DeepSeek ({}):\n---\n{}\n---",
-            e, first.message.content
+            "Ошибка парсинга JSON от OpenRouter ({}):\n---\n{}\n---",
+            e, raw
         )
     })?;
     Ok(summary)

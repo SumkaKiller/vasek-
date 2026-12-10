@@ -1,5 +1,7 @@
 /target
 api_key.txt
+yandex_key.txt
+gemini_key.txt
 *.db
 *.db-wal
 *.db-shm

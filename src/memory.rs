@@ -50,6 +50,10 @@ pub fn init() -> Result<Connection, Box<dyn std::error::Error>> {
 }
 
 pub fn set_core_section(conn: &Connection, section: &str, content: &str) -> Result<()> {
+    if content.trim().is_empty() {
+        conn.execute("DELETE FROM core_state WHERE section = ?1", params![section])?;
+        return Ok(());
+    }
     conn.execute("INSERT INTO core_state (section, content, updated_at) VALUES (?1, ?2, unixepoch()) ON CONFLICT(section) DO UPDATE SET content = excluded.content, updated_at = unixepoch()", params![section, content])?;
     Ok(())
 }
@@ -97,9 +101,35 @@ pub fn search_episodes(conn: &Connection, query: &str, limit: usize) -> Result<V
     let fts_query = words.join(" OR ");
 
     let mut stmt = conn.prepare(
-        "SELECT summary FROM episodes_fts WHERE episodes_fts MATCH ?1 ORDER BY rank LIMIT ?2",
+        "SELECT date(e.created_at, 'unixepoch', 'localtime'), e.summary
+         FROM episodes_fts f
+         JOIN episodes e ON e.id = f.rowid
+         WHERE episodes_fts MATCH ?1
+         ORDER BY f.rank
+         LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![fts_query, limit as i64], |row| row.get(0))?;
+    let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
+        let date: String = row.get(0)?;
+        let summary: String = row.get(1)?;
+        Ok(format!("[{}] {}", date, summary))
+    })?;
+    rows.collect()
+}
+
+pub fn get_recent_episodes(conn: &Connection, days_back: i64, limit: usize) -> Result<Vec<String>> {
+    let offset = format!("-{} days", days_back.max(0));
+    let mut stmt = conn.prepare(
+        "SELECT date(created_at, 'unixepoch', 'localtime'), summary
+         FROM episodes
+         WHERE created_at >= unixepoch('now', 'localtime', 'start of day', ?1, 'utc')
+         ORDER BY created_at DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![offset, limit as i64], |row| {
+        let date: String = row.get(0)?;
+        let summary: String = row.get(1)?;
+        Ok(format!("[{}] {}", date, summary))
+    })?;
     rows.collect()
 }
 
@@ -122,7 +152,7 @@ pub fn get_day_messages(conn: &Connection) -> Result<Vec<(String, String)>> {
 }
 
 pub fn has_yesterday_messages(conn: &Connection) -> Result<bool> {
-    let mut stmt = conn.prepare("SELECT 1 FROM day_buffer WHERE created_at < unixepoch('now', 'localtime', 'start of day') LIMIT 1")?;
+    let mut stmt = conn.prepare("SELECT 1 FROM day_buffer WHERE created_at < unixepoch('now', 'localtime', 'start of day', 'utc') LIMIT 1")?;
     stmt.exists([])
 }
 

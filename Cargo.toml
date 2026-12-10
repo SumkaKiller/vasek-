@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 tokio = { version = "*", features = ["full"] }
-reqwest = { version = "*", features = ["json"] }
+reqwest = { version = "*", features = ["json", "form"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "*"
 rusqlite = { version = "0.43.0", features = ["bundled"]}
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "wav"] }

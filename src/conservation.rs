@@ -37,6 +37,7 @@ impl Conversation {
         &self.history
     }
 
+    #[allow(dead_code)]
     pub fn set_system_prompt(&mut self, prompt: String) {
         if let Some(first) = self.history.first_mut() {
             first.content = prompt;
