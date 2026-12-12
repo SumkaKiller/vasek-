@@ -1,152 +1,106 @@
-use std::io::Cursor;
-use std::num::NonZero;
+use std::io::{BufRead, BufReader, Cursor, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
-const GEMINI_TTS_MODELS: &[&str] = &[
-    "gemini-3.8-flash-lite-tts",
-    "gemini-3.8-flash-tts",
-];
+pub struct TtsWorker {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
 
 fn clean_text(text: &str) -> String {
     text.replace('*', "")
         .replace('#', "")
         .replace('`', "")
+        .replace('\n', " ")
         .trim()
         .to_string()
 }
 
-fn load_gemini_key() -> Result<String, Box<dyn std::error::Error>> {
-    let raw = std::fs::read_to_string("src/gemini_key.txt")
-        .map_err(|_| "Нет файла src/gemini_key.txt — вставь туда API-ключ Google AI Studio")?;
-    let key = raw.trim().to_string();
-    if key.is_empty() {
-        return Err("Файл src/gemini_key.txt пустой".into());
-    }
-    Ok(key)
-}
+impl TtsWorker {
+    pub fn start() -> Result<Self, Box<dyn std::error::Error>> {
+        println!("[tts: загружаю локальный Piper (ru_RU-dmitri-medium)...]");
+        let mut child = Command::new("python")
+            .env("PYTHONUTF8", "1")
+            .arg("-u")
+            .arg("tts_worker.py")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
 
-fn decode_base64(input: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u32 = 0;
+        let stdin = child.stdin.take().ok_or("Не удалось открыть stdin tts_worker")?;
+        let stdout_raw = child.stdout.take().ok_or("Не удалось открыть stdout tts_worker")?;
+        let mut stdout = BufReader::new(stdout_raw);
 
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            _ => continue,
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
+        let mut ready = String::new();
+        stdout.read_line(&mut ready)?;
+        if ready.trim() != "READY" {
+            return Err(format!("tts_worker не запустился: {}", ready.trim()).into());
         }
-    }
-    out
-}
+        println!("[tts: готов]");
 
-pub async fn speak(
-    client: &reqwest::Client,
-    text: &str,
-    voice: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let cleaned = clean_text(text);
-    if cleaned.is_empty() {
-        return Ok(());
+        Ok(Self {
+            _child: child,
+            stdin,
+            stdout,
+        })
     }
 
-    let api_key = load_gemini_key()?;
-
-    let prompt = format!(
-        "Прочитай живым разговорным голосом как близкий друг, с естественной интонацией: {}",
-        cleaned
-    );
-
-    let body = json!({
-        "contents": [
-            {
-                "role": "user",
-                "parts": [{ "text": prompt }]
-            }
-        ],
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": {
-                        "voiceName": voice
-                    }
-                }
-            }
-        }
-    });
-
-    let mut data: Option<Value> = None;
-    let mut last_err = String::new();
-
-    for model in GEMINI_TTS_MODELS {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            model, api_key
-        );
-        let resp = client.post(&url).json(&body).send().await?;
-        let status = resp.status();
-
-        if status.is_success() {
-            data = Some(resp.json().await?);
-            break;
+    pub async fn speak(
+        &mut self,
+        text: &str,
+        started_at: std::time::Instant,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cleaned = clean_text(text);
+        if cleaned.is_empty() {
+            return Ok(());
         }
 
-        let err_text = resp.text().await.unwrap_or_default();
-        last_err = format!("Gemini TTS ({}) HTTP {}: {}", model, status, err_text);
-        if status.as_u16() != 429 {
-            return Err(last_err.into());
+        let wav_path = std::env::temp_dir().join(format!("vasek_tts_{}.wav", std::process::id()));
+        let req = json!({
+            "text": cleaned,
+            "out": wav_path.to_string_lossy(),
+        });
+
+        writeln!(self.stdin, "{}", req)?;
+        self.stdin.flush()?;
+
+        let mut resp = String::new();
+        self.stdout.read_line(&mut resp)?;
+        let resp = resp.trim();
+        if let Some(err) = resp.strip_prefix("__ERR__:") {
+            return Err(format!("Piper TTS ошибка: {}", err).into());
         }
-    }
+        if resp != "OK" {
+            return Err(format!("Неожиданный ответ tts_worker: {}", resp).into());
+        }
 
-    let data = data.ok_or(last_err)?;
-    let b64 = data["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
-        .as_str()
-        .ok_or_else(|| format!("Gemini TTS не вернул аудио: {}", data))?;
+        let bytes = tokio::fs::read(&wav_path).await?;
+        let _ = tokio::fs::remove_file(&wav_path).await;
+        if bytes.is_empty() {
+            return Err("Piper TTS вернул пустой файл".into());
+        }
 
-    let bytes = decode_base64(b64);
-    if bytes.is_empty() {
-        return Err("Gemini TTS вернул пустой аудиопоток".into());
-    }
-
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let sink_handle = rodio::DeviceSinkBuilder::open_default_sink()
-            .map_err(|e| format!("Не удалось открыть аудиовыход: {}", e))?;
-        let player = rodio::Player::connect_new(&sink_handle.mixer());
-
-        if bytes.starts_with(b"RIFF") {
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut sink_handle = rodio::DeviceSinkBuilder::open_default_sink()
+                .map_err(|e| format!("Не удалось открыть аудиовыход: {}", e))?;
+            sink_handle.log_on_drop(false);
+            let player = rodio::Player::connect_new(&sink_handle.mixer());
             let cursor = Cursor::new(bytes);
             let source = rodio::Decoder::try_from(cursor)
                 .map_err(|e| format!("Ошибка декодирования WAV: {}", e))?;
             player.append(source);
-        } else {
-            let samples: Vec<f32> = bytes
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-                .collect();
-            let source = rodio::buffer::SamplesBuffer::new(
-                NonZero::new(1).unwrap(),
-                NonZero::new(24000).unwrap(),
-                samples,
+            println!(
+                "[таймер: до старта озвучки {:.2}с]",
+                started_at.elapsed().as_secs_f64()
             );
-            player.append(source);
-        }
+            player.sleep_until_end();
+            Ok(())
+        })
+        .await??;
 
-        player.sleep_until_end();
         Ok(())
-    })
-    .await??;
-
-    Ok(())
+    }
 }

@@ -1,4 +1,5 @@
 /target
+/models
 api_key.txt
 yandex_key.txt
 gemini_key.txt

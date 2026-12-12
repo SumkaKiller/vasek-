@@ -7,7 +7,7 @@ use crate::memory;
 
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
-const CHAT_MODEL: &str = "x-ai/grok-4.3";
+const CHAT_MODEL: &str = "z-ai/glm-5.3-flash";
 const COMPRESS_MODEL: &str = "z-ai/glm-5.3";
 
 const COMPRESS_PROMPT: &str = r#"Ты — аналитик долговременной памяти личного ИИ-советника.
@@ -197,11 +197,8 @@ pub async fn llm_req(
             "model": CHAT_MODEL,
             "messages": &messages,
             "tools": &tools,
-            "reasoning": { "effort": "none" },
-            "max_tokens": 500,
-            "temperature": 0.9,
-            "presence_penalty": 0.5,
-            "frequency_penalty": 0.3,
+            "max_tokens": 1500,
+            "temperature": 0.65,
         });
 
         let resp = client

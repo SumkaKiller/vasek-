@@ -3,6 +3,7 @@ mod llm;
 mod conservation;
 mod memory;
 mod persona;
+mod stt;
 mod tts;
 use crate::conservation::Conversation;
 
@@ -59,23 +60,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut voice_enabled = true;
-    let mut voice = "Fenrir".to_string();
+    let mut tts_worker = tts::TtsWorker::start()?;
+    let mut stt_worker: Option<stt::SttWorker> = None;
+    let mut talk_mode = false;
 
     loop {
-        print!("вы: ");
+        if talk_mode {
+            print!("[Enter — говорить, stop — выйти]: ");
+        } else {
+            print!("вы: ");
+        }
         io::stdout().flush()?;
-        let mut user_input = String::new();
-        io::stdin().read_line(&mut user_input)?;
-        let user_input = user_input.trim();
+        let mut raw_input = String::new();
+        io::stdin().read_line(&mut raw_input)?;
+        let mut user_input = raw_input.trim().to_string();
 
-        if let Some(new_voice) = user_input.strip_prefix("/voice ") {
-            let new_voice = new_voice.trim();
-            if !new_voice.is_empty() {
-                voice = new_voice.to_string();
-                println!("[голос: {}]", voice);
+        if user_input == "/talk" || (talk_mode && user_input == "stop") {
+            talk_mode = !talk_mode;
+            if talk_mode && stt_worker.is_none() {
+                stt_worker = Some(stt::SttWorker::start()?);
             }
+            println!(
+                "[голосовой режим: {}]",
+                if talk_mode { "вкл" } else { "выкл" }
+            );
             continue;
         }
+
+        let use_mic = user_input == "/m" || user_input == "/mic" || (talk_mode && user_input.is_empty());
+        if use_mic {
+            if stt_worker.is_none() {
+                stt_worker = Some(stt::SttWorker::start()?);
+            }
+            let wav_path = stt::record_until_enter()?;
+            let started_stt = std::time::Instant::now();
+            let recognized = stt_worker.as_mut().unwrap().transcribe(&wav_path)?;
+            let _ = std::fs::remove_file(&wav_path);
+            if recognized.is_empty() {
+                println!("[stt: тишина]");
+                continue;
+            }
+            println!(
+                "вы (голос, {:.2}с): {}",
+                started_stt.elapsed().as_secs_f64(),
+                recognized
+            );
+            user_input = recognized;
+        }
+
+        let user_input = user_input.as_str();
 
         match user_input {
             "" => continue,
@@ -109,12 +142,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         conv.add_user(user_input);
         memory::append_day_message(&conn, "user", user_input)?;
 
+        let started_at = std::time::Instant::now();
         let raw_text = llm::llm_req(&client, &conv, &conn).await?;
 
         println!("колонка ответила: {}", raw_text);
+        println!(
+            "[таймер: ответ LLM {:.2}с]",
+            started_at.elapsed().as_secs_f64()
+        );
 
         if voice_enabled {
-            if let Err(e) = tts::speak(&client, &raw_text, &voice).await {
+            if let Err(e) = tts_worker.speak(&raw_text, started_at).await {
                 eprintln!("[ошибка озвучки: {}]", e);
             }
         }
