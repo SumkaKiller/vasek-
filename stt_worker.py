@@ -14,7 +14,15 @@ import onnx_asr
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
 
-model = onnx_asr.load_model("gigaam-v4-e2e-rnnt", quantization="int8")
+model = None
+for name in ("gigaam-v4-e2e-rnnt", "gigaam-v3-e2e-rnnt"):
+    try:
+        model = onnx_asr.load_model(name, quantization="int8")
+        break
+    except Exception:
+        continue
+if model is None:
+    raise RuntimeError("Не удалось загрузить модель GigaAM")
 print("READY", flush=True)
 
 
