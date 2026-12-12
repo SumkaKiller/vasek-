@@ -11,3 +11,4 @@ serde_json = "*"
 rusqlite = { version = "0.43.0", features = ["bundled"]}
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "wav"] }
 cpal = "0.18.2"
+chrono = "0.4"

@@ -33,6 +33,40 @@ pub fn play_beep() {
     }
 }
 
+/// Звонок для сработавшего таймера или будильника (4 коротких двойных сигнала).
+pub fn play_alarm() {
+    let sample_rate = 24000usize;
+    let beep_len = sample_rate * 140 / 1000;
+    let gap_len = sample_rate * 90 / 1000;
+    let pause_len = sample_rate * 350 / 1000;
+    let mut samples = Vec::new();
+
+    for _ in 0..4 {
+        for freq in [880.0f32, 1174.66f32] {
+            for i in 0..beep_len {
+                let t = i as f32 / sample_rate as f32;
+                let env = (i as f32 / 150.0).min(1.0) * ((beep_len - i) as f32 / 200.0).min(1.0);
+                let s = (std::f32::consts::TAU * freq * t).sin() * 0.45 * env;
+                samples.push(s);
+            }
+            samples.extend(std::iter::repeat(0.0f32).take(gap_len));
+        }
+        samples.extend(std::iter::repeat(0.0f32).take(pause_len));
+    }
+
+    if let Ok(mut sink_handle) = rodio::DeviceSinkBuilder::open_default_sink() {
+        sink_handle.log_on_drop(false);
+        let player = rodio::Player::connect_new(&sink_handle.mixer());
+        let source = rodio::buffer::SamplesBuffer::new(
+            NonZero::new(1).unwrap(),
+            NonZero::new(sample_rate as u32).unwrap(),
+            samples,
+        );
+        player.append(source);
+        player.sleep_until_end();
+    }
+}
+
 pub struct TtsWorker {
     _child: Child,
     stdin: ChildStdin,

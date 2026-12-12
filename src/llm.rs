@@ -1,9 +1,52 @@
+use std::sync::{Mutex, OnceLock};
+
+use chrono::{Datelike, Local, Timelike, Weekday};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::API_KEY;
 use crate::conservation::{Conversation, Message};
 use crate::memory;
+use crate::tts;
+
+static ALERTS: OnceLock<Mutex<Vec<(String, chrono::DateTime<Local>)>>> = OnceLock::new();
+
+fn alerts_store() -> &'static Mutex<Vec<(String, chrono::DateTime<Local>)>> {
+    ALERTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn ru_weekday(w: Weekday) -> &'static str {
+    match w {
+        Weekday::Mon => "понедельник",
+        Weekday::Tue => "вторник",
+        Weekday::Wed => "среда",
+        Weekday::Thu => "четверг",
+        Weekday::Fri => "пятница",
+        Weekday::Sat => "суббота",
+        Weekday::Sun => "воскресенье",
+    }
+}
+
+fn schedule_alert(kind: &'static str, wait_secs: u64, label: String) -> String {
+    let fire_at = Local::now() + chrono::Duration::seconds(wait_secs as i64);
+    let fire_str = fire_at.format("%H:%M:%S").to_string();
+    let desc = format!("{} «{}» на {}", kind, label, fire_str);
+
+    if let Ok(mut list) = alerts_store().lock() {
+        let now = Local::now();
+        list.retain(|(_, at)| *at > now);
+        list.push((desc.clone(), fire_at));
+    }
+
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+        println!("\n[{} СРАБОТАЛ: {}]", kind, label);
+        let _ = tokio::task::spawn_blocking(tts::play_alarm).await;
+    });
+
+    println!("[поставлен {}]", desc);
+    format!("Готово, поставлен {}.", desc)
+}
 
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -138,6 +181,74 @@ fn tools_schema() -> Value {
                     "required": ["section", "content"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_current_time",
+                "description": "Узнать точное текущее локальное время, дату и день недели.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "set_timer",
+                "description": "Поставить таймер обратного отсчёта на указанное количество секунд.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "seconds": {
+                            "type": "integer",
+                            "description": "Длительность таймера в секундах (например, 300 для 5 минут)"
+                        },
+                        "label": {
+                            "type": "string",
+                            "description": "Короткое название таймера (например: 'пельмени', 'отдых')"
+                        }
+                    },
+                    "required": ["seconds"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "set_alarm",
+                "description": "Поставить будильник на конкретное локальное время (часы и минуты, формат 24 часа).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "hour": {
+                            "type": "integer",
+                            "description": "Час (0..23)"
+                        },
+                        "minute": {
+                            "type": "integer",
+                            "description": "Минута (0..59)"
+                        },
+                        "label": {
+                            "type": "string",
+                            "description": "Название будильника (например: 'подъём в школу')"
+                        }
+                    },
+                    "required": ["hour", "minute"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_timers",
+                "description": "Показать список всех активных таймеров и будильников.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
         }
     ])
 }
@@ -174,6 +285,55 @@ fn run_tool(conn: &rusqlite::Connection, name: &str, args_json: &str) -> String 
                     "Готово, секция обновлена.".to_string()
                 }
                 Err(e) => format!("Ошибка обновления ядра: {}", e),
+            }
+        }
+        "get_current_time" => {
+            let now = Local::now();
+            format!(
+                "{}, {}",
+                now.format("%Y-%m-%d %H:%M:%S"),
+                ru_weekday(now.weekday())
+            )
+        }
+        "set_timer" => {
+            let secs = args["seconds"].as_u64().unwrap_or(0);
+            if secs == 0 {
+                return "Ошибка: укажи количество секунд больше нуля.".to_string();
+            }
+            let label = args["label"].as_str().unwrap_or("таймер").to_string();
+            schedule_alert("ТАЙМЕР", secs, label)
+        }
+        "set_alarm" => {
+            let hour = args["hour"].as_i64().unwrap_or(-1);
+            let minute = args["minute"].as_i64().unwrap_or(-1);
+            if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+                return "Ошибка: некорректное время (час 0..23, минута 0..59).".to_string();
+            }
+            let now = Local::now();
+            let now_secs =
+                now.hour() as i64 * 3600 + now.minute() as i64 * 60 + now.second() as i64;
+            let target_secs = hour * 3600 + minute * 60;
+            let mut wait_secs = target_secs - now_secs;
+            if wait_secs <= 0 {
+                wait_secs += 24 * 3600;
+            }
+            let label = args["label"].as_str().unwrap_or("будильник").to_string();
+            schedule_alert("БУДИЛЬНИК", wait_secs as u64, label)
+        }
+        "list_timers" => {
+            let now = Local::now();
+            if let Ok(mut list) = alerts_store().lock() {
+                list.retain(|(_, at)| *at > now);
+                if list.is_empty() {
+                    "Активных таймеров и будильников нет.".to_string()
+                } else {
+                    list.iter()
+                        .map(|(desc, _)| desc.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            } else {
+                "Ошибка чтения списка таймеров.".to_string()
             }
         }
         _ => format!("Неизвестный инструмент: {}", name),
