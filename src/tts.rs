@@ -48,10 +48,23 @@ fn clean_text(text: &str) -> String {
         .to_string()
 }
 
+fn python_bin() -> String {
+    if let Ok(p) = std::env::var("VASEK_PYTHON") {
+        if !p.trim().is_empty() {
+            return p;
+        }
+    }
+    if cfg!(windows) {
+        "python".to_string()
+    } else {
+        "python3".to_string()
+    }
+}
+
 impl TtsWorker {
     pub fn start() -> Result<Self, Box<dyn std::error::Error>> {
         println!("[tts: загружаю локальный Piper (ru_RU-dmitri-medium)...]");
-        let mut child = Command::new("python")
+        let mut child = Command::new(python_bin())
             .env("PYTHONUTF8", "1")
             .arg("-u")
             .arg("tts_worker.py")

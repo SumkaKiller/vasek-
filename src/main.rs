@@ -108,17 +108,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tts_worker = tts::TtsWorker::start()?;
     let mut stt_worker: Option<stt::SttWorker> = None;
     let mut talk_mode = false;
+    let mut auto_wake = std::env::args().any(|a| a == "--wake");
 
     loop {
-        if talk_mode {
-            print!("[Enter — говорить, stop — выйти]: ");
+        let mut user_input = if auto_wake {
+            auto_wake = false;
+            "/wake".to_string()
         } else {
-            print!("вы: ");
-        }
-        io::stdout().flush()?;
-        let mut raw_input = String::new();
-        io::stdin().read_line(&mut raw_input)?;
-        let mut user_input = raw_input.trim().to_string();
+            if talk_mode {
+                print!("[Enter — говорить, stop — выйти]: ");
+            } else {
+                print!("вы: ");
+            }
+            io::stdout().flush()?;
+            let mut raw_input = String::new();
+            io::stdin().read_line(&mut raw_input)?;
+            raw_input.trim().to_string()
+        };
 
         if user_input == "/talk" || (talk_mode && user_input == "stop") {
             talk_mode = !talk_mode;
@@ -138,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("[режим \"Васёк\" включён — просто зови по имени; скажи \"Васёк, стоп\" чтобы выйти]");
             loop {
-                let Some(wav_path) = stt::record_until_silence(0.0, 0.9, None)? else {
+                let Some(wav_path) = stt::record_until_silence(0.0, 1.5, None)? else {
                     continue;
                 };
                 let started_stt = std::time::Instant::now();
@@ -155,7 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if cmd.is_empty() {
                     println!("[васёк: слушаю...]");
                     tts::play_beep();
-                    let Some(q_wav) = stt::record_until_silence(7.0, 1.1, None)? else {
+                    let Some(q_wav) = stt::record_until_silence(7.0, 1.8, None)? else {
                         println!("[stt: тишина]");
                         continue;
                     };
@@ -186,6 +192,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 handle_turn(&client, &conn, &mut conv, &mut tts_worker, voice_enabled, &cmd).await?;
+
+                // После ответа ещё 3.5 сек слушаем продолжение диалога без слова «Васёк»
+                let mut exit_wake = false;
+                loop {
+                    let Some(f_wav) = stt::record_until_silence(
+                        3.5,
+                        1.8,
+                        Some("[слушаю продолжение 3.5с...]"),
+                    )? else {
+                        println!("[жду \"Васёк\"...]");
+                        break;
+                    };
+                    let f_start = std::time::Instant::now();
+                    let f_text = stt_worker.as_mut().unwrap().transcribe(&f_wav)?;
+                    let _ = std::fs::remove_file(&f_wav);
+                    if f_text.is_empty() {
+                        println!("[жду \"Васёк\"...]");
+                        break;
+                    }
+                    println!(
+                        "вы (голос, {:.2}с): {}",
+                        f_start.elapsed().as_secs_f64(),
+                        f_text
+                    );
+                    if is_stop_phrase(&f_text) {
+                        exit_wake = true;
+                        break;
+                    }
+                    handle_turn(&client, &conn, &mut conv, &mut tts_worker, voice_enabled, &f_text).await?;
+                }
+                if exit_wake {
+                    println!("[режим \"Васёк\" выключен]");
+                    break;
+                }
             }
             continue;
         }
@@ -195,7 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if stt_worker.is_none() {
                 stt_worker = Some(stt::SttWorker::start()?);
             }
-            let Some(wav_path) = stt::record_until_silence(8.0, 1.0, Some("[слушаю... говори, стоп сам по тишине]"))? else {
+            let Some(wav_path) = stt::record_until_silence(8.0, 1.8, Some("[слушаю... говори, стоп сам по тишине]"))? else {
                 println!("[stt: тишина]");
                 continue;
             };

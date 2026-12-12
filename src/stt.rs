@@ -14,10 +14,23 @@ pub struct SttWorker {
     stdout: BufReader<ChildStdout>,
 }
 
+fn python_bin() -> String {
+    if let Ok(p) = std::env::var("VASEK_PYTHON") {
+        if !p.trim().is_empty() {
+            return p;
+        }
+    }
+    if cfg!(windows) {
+        "python".to_string()
+    } else {
+        "python3".to_string()
+    }
+}
+
 impl SttWorker {
     pub fn start() -> Result<Self, Box<dyn std::error::Error>> {
         println!("[stt: загружаю GigaAM v4...]");
-        let mut child = Command::new("python")
+        let mut child = Command::new(python_bin())
             .env("PYTHONUTF8", "1")
             .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
             .env("HF_HUB_OFFLINE", "1")
