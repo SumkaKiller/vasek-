@@ -1,8 +1,12 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+const WAKE_WORDS: &[&str] = &["васек", "васян", "вася", "василий", "васюк", "васька"];
 
 pub struct SttWorker {
     _child: Child,
@@ -42,7 +46,10 @@ impl SttWorker {
         })
     }
 
-    pub fn transcribe(&mut self, wav_path: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
+    pub fn transcribe(
+        &mut self,
+        wav_path: &std::path::Path,
+    ) -> Result<String, Box<dyn std::error::Error>> {
         writeln!(self.stdin, "{}", wav_path.display())?;
         self.stdin.flush()?;
 
@@ -56,7 +63,27 @@ impl SttWorker {
     }
 }
 
-pub fn record_until_enter() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+fn chunk_rms(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let v = s as f64 / 32768.0;
+            v * v
+        })
+        .sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+/// Записывает речь с микрофона и автоматически останавливается по тишине (VAD).
+/// `max_wait_secs == 0.0` означает ждать начала речи бесконечно (для режима /wake).
+pub fn record_until_silence(
+    max_wait_secs: f32,
+    silence_secs: f32,
+    prompt_msg: Option<&str>,
+) -> Result<Option<std::path::PathBuf>, Box<dyn std::error::Error>> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -65,8 +92,8 @@ pub fn record_until_enter() -> Result<std::path::PathBuf, Box<dyn std::error::Er
     let sample_rate = config.sample_rate();
     let channels = config.channels() as usize;
 
-    let samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
-    let samples_clone = Arc::clone(&samples);
+    let incoming: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
+    let incoming_clone = Arc::clone(&incoming);
 
     let err_fn = |err| {
         let msg = format!("{}", err);
@@ -79,7 +106,7 @@ pub fn record_until_enter() -> Result<std::path::PathBuf, Box<dyn std::error::Er
         cpal::SampleFormat::F32 => device.build_input_stream(
             config.into(),
             move |data: &[f32], _| {
-                if let Ok(mut buf) = samples_clone.lock() {
+                if let Ok(mut buf) = incoming_clone.lock() {
                     for frame in data.chunks(channels) {
                         let mono = frame.iter().copied().sum::<f32>() / channels as f32;
                         let s = (mono.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
@@ -93,7 +120,7 @@ pub fn record_until_enter() -> Result<std::path::PathBuf, Box<dyn std::error::Er
         cpal::SampleFormat::I16 => device.build_input_stream(
             config.into(),
             move |data: &[i16], _| {
-                if let Ok(mut buf) = samples_clone.lock() {
+                if let Ok(mut buf) = incoming_clone.lock() {
                     for frame in data.chunks(channels) {
                         let sum: i32 = frame.iter().map(|&s| s as i32).sum();
                         buf.push((sum / channels as i32) as i16);
@@ -106,7 +133,7 @@ pub fn record_until_enter() -> Result<std::path::PathBuf, Box<dyn std::error::Er
         cpal::SampleFormat::U16 => device.build_input_stream(
             config.into(),
             move |data: &[u16], _| {
-                if let Ok(mut buf) = samples_clone.lock() {
+                if let Ok(mut buf) = incoming_clone.lock() {
                     for frame in data.chunks(channels) {
                         let sum: i32 = frame.iter().map(|&s| (s as i32) - 32768).sum();
                         buf.push((sum / channels as i32) as i16);
@@ -120,18 +147,118 @@ pub fn record_until_enter() -> Result<std::path::PathBuf, Box<dyn std::error::Er
     };
 
     stream.play()?;
-    print!("[слушаю... нажми Enter, когда договоришь]");
-    std::io::stdout().flush()?;
 
-    let mut dummy = String::new();
-    std::io::stdin().read_line(&mut dummy)?;
+    // Быстрая калибровка фонового шума комнаты (~250 мс)
+    std::thread::sleep(Duration::from_millis(250));
+    let calib_samples = {
+        let mut buf = incoming.lock().map_err(|_| "Mutex poisoned")?;
+        std::mem::take(&mut *buf)
+    };
+    let noise_rms = chunk_rms(&calib_samples);
+    let speech_threshold = (noise_rms * 2.8).clamp(0.014, 0.10);
+    let keep_threshold = speech_threshold * 0.65;
+
+    if let Some(msg) = prompt_msg {
+        println!("{}", msg);
+    }
+
+    let pre_roll_cap = (sample_rate as usize * 4) / 10; // 0.4 сек до начала речи
+    let mut pre_roll: VecDeque<i16> = VecDeque::with_capacity(pre_roll_cap + 2048);
+    let mut recorded: Vec<i16> = Vec::new();
+
+    let wait_started = Instant::now();
+    let mut speaking = false;
+    let mut speech_started = Instant::now();
+    let mut last_voice = Instant::now();
+
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let chunk = {
+            let mut buf = incoming.lock().map_err(|_| "Mutex poisoned")?;
+            std::mem::take(&mut *buf)
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+
+        let rms = chunk_rms(&chunk);
+
+        if !speaking {
+            for &s in &chunk {
+                pre_roll.push_back(s);
+            }
+            while pre_roll.len() > pre_roll_cap {
+                pre_roll.pop_front();
+            }
+
+            if rms >= speech_threshold {
+                speaking = true;
+                speech_started = Instant::now();
+                last_voice = Instant::now();
+                recorded.extend(pre_roll.drain(..));
+            } else if max_wait_secs > 0.0 && wait_started.elapsed().as_secs_f32() >= max_wait_secs {
+                drop(stream);
+                return Ok(None);
+            }
+        } else {
+            recorded.extend_from_slice(&chunk);
+            if rms >= keep_threshold {
+                last_voice = Instant::now();
+            }
+            if last_voice.elapsed().as_secs_f32() >= silence_secs
+                || speech_started.elapsed().as_secs_f32() >= 20.0
+            {
+                break;
+            }
+        }
+    }
+
     drop(stream);
 
-    let pcm = samples.lock().map_err(|_| "Mutex poisoned")?.clone();
-    let wav_path = std::env::temp_dir().join(format!("vasek_stt_{}.wav", std::process::id()));
-    write_wav(&wav_path, sample_rate, &pcm)?;
+    if recorded.len() < (sample_rate as usize) / 4 {
+        return Ok(None);
+    }
 
-    Ok(wav_path)
+    let wav_path = std::env::temp_dir().join(format!("vasek_stt_{}.wav", std::process::id()));
+    write_wav(&wav_path, sample_rate, &recorded)?;
+    Ok(Some(wav_path))
+}
+
+/// Проверяет, есть ли в распознанной фразе обращение «Васёк / Васян / Вася».
+/// Возвращает:
+/// - `None` — если имени нет;
+/// - `Some("")` — если позвали просто по имени без вопроса;
+/// - `Some(текст)` — если сразу сказали фразу целиком.
+pub fn extract_wake_command(text: &str) -> Option<String> {
+    let lower = text.to_lowercase().replace('ё', "е");
+    let mut found_wake = false;
+    let mut after_words: Vec<&str> = Vec::new();
+
+    for raw_word in lower.split_whitespace() {
+        let clean: String = raw_word.chars().filter(|c| c.is_alphabetic()).collect();
+        if !found_wake {
+            if WAKE_WORDS.iter().any(|&w| clean == w) {
+                found_wake = true;
+            }
+        } else {
+            after_words.push(raw_word);
+        }
+    }
+
+    if !found_wake {
+        return None;
+    }
+
+    let remainder: String = after_words
+        .join(" ")
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_string();
+
+    if remainder.chars().count() < 2 {
+        Some(String::new())
+    } else {
+        Some(text.trim().to_string())
+    }
 }
 
 fn write_wav(

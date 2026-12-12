@@ -1,7 +1,37 @@
 use std::io::{BufRead, BufReader, Cursor, Write};
+use std::num::NonZero;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::json;
+
+/// Короткий мягкий сигнал «я слушаю» (для активации по слову «Васёк»).
+pub fn play_beep() {
+    let sample_rate = 24000usize;
+    let part_len = sample_rate * 65 / 1000; // 65 мс на тон
+    let mut samples = Vec::with_capacity(part_len * 2);
+
+    for (idx, freq) in [(0usize, 520.0f32), (1usize, 780.0f32)] {
+        let _ = idx;
+        for i in 0..part_len {
+            let t = i as f32 / sample_rate as f32;
+            let env = (i as f32 / 120.0).min(1.0) * ((part_len - i) as f32 / 180.0).min(1.0);
+            let s = (std::f32::consts::TAU * freq * t).sin() * 0.22 * env;
+            samples.push(s);
+        }
+    }
+
+    if let Ok(mut sink_handle) = rodio::DeviceSinkBuilder::open_default_sink() {
+        sink_handle.log_on_drop(false);
+        let player = rodio::Player::connect_new(&sink_handle.mixer());
+        let source = rodio::buffer::SamplesBuffer::new(
+            NonZero::new(1).unwrap(),
+            NonZero::new(sample_rate as u32).unwrap(),
+            samples,
+        );
+        player.append(source);
+        player.sleep_until_end();
+    }
+}
 
 pub struct TtsWorker {
     _child: Child,
